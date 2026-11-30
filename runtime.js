@@ -14,7 +14,7 @@ async function checkedFetch(url, label) {
   }
 }
 
-export async function prepareRuntime({profile} = {}) {
+export async function prepareRuntime() {
   if (!globalThis.isSecureContext) throw new Error('WebGPU 需要 HTTPS 或 localhost。');
   if (!navigator.gpu) throw new Error('此浏览器未提供 WebGPU。请使用新版 Chrome 或 Edge，并开启图形加速。');
   const adapter = await navigator.gpu.requestAdapter();
@@ -31,7 +31,6 @@ export async function prepareRuntime({profile} = {}) {
   ort.env.wasm.wasmPaths = RUNTIME;
   ort.env.wasm.numThreads = 1;  // GitHub Pages need not set cross-origin isolation headers.
   ort.env.webgpu.adapter = adapter;
-  if (profile) ort.env.webgpu.profiling = {mode: 'default', ondata: profile};
   const config = await (await checkedFetch(new URL('config.json', MODELS), '采样配置')).json();
   return {ort, adapter, config, bars: alphaBars(config.schedule)};
 }

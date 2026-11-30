@@ -90,26 +90,43 @@ RUN_MODE = r'''async ({mode, repeats}) => {
 }'''
 
 
-PROFILE = r'''async () => {
+COUNT_GPU_CALLS = r'''(() => {
+  if (!globalThis.GPUAdapter || !globalThis.GPUComputePassEncoder) return;
+  const counts = {dispatches: 0, adapters: []};
+  globalThis.webgpuTestCounts = counts;
+  const requestDevice = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = function(...args) {
+    const {vendor, architecture, isFallbackAdapter} = this.info;
+    counts.adapters.push({vendor, architecture, isFallbackAdapter});
+    return requestDevice.apply(this, args);
+  };
+  for (const name of ['dispatchWorkgroups', 'dispatchWorkgroupsIndirect']) {
+    const dispatch = GPUComputePassEncoder.prototype[name];
+    GPUComputePassEncoder.prototype[name] = function(...args) {
+      counts.dispatches++;
+      return dispatch.apply(this, args);
+    };
+  }
+})();'''
+
+
+VERIFY_GPU = r'''async () => {
   const {prepareRuntime, loadNetwork} = await import('./runtime.js');
-  const submissions = [];
-  const rt = await prepareRuntime({profile: data => submissions.push(data)});
-  const support = rt.adapter.features.has('timestamp-query');
-  if (!support) return {timestampQuery: false};
-  const output = {};
+  const rt = await prepareRuntime();
+  const evidence = globalThis.webgpuTestCounts;
+  const output = {requested_devices: evidence.adapters};
   for (const mode of ['unconditional', 'conditional']) {
     const network = await loadNetwork(rt, mode);
+    const before = evidence.dispatches;
     await network.predict(new Float32Array(784), 999, 7);
-    const queue = rt.ort.env.webgpu.device?.queue;
-    if (queue) await queue.onSubmittedWorkDone();
-    for (let attempt = 0; attempt < 20 && !submissions.length; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 30));
-    }
-    const nodes = submissions.splice(0);
-    output[mode] = {gpuEvents: nodes.length, example: nodes.slice(0, 3)};
+    output[mode] = {compute_dispatches: evidence.dispatches - before};
+    if (output[mode].compute_dispatches < 1) throw new Error(`No WebGPU compute dispatch: ${mode}`);
     await network.release();
   }
-  return {timestampQuery: true, ...output};
+  if (!evidence.adapters.length || evidence.adapters.some(adapter => adapter.isFallbackAdapter)) {
+    throw new Error('Inference did not request a hardware WebGPU device');
+  }
+  return output;
 }'''
 
 
@@ -194,9 +211,10 @@ def main():
             print(mode, data['singleError'], data['finalError'], data['median_ms'], flush=True)
             context.close()
         profiling_context = browser.new_context()
+        profiling_context.add_init_script(COUNT_GPU_CALLS)
         profile_page = profiling_context.new_page()
         profile_page.goto(args.url, wait_until='domcontentloaded')
-        result['webgpu_profile'] = profile_page.evaluate(PROFILE)
+        result['webgpu_dispatch'] = profile_page.evaluate(VERIFY_GPU)
         profiling_context.close()
         result['ui'] = verify_ui(browser, args.url, args.output)
         write_json(args.output / 'results.json', result)
