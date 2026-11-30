@@ -1,4 +1,4 @@
-import {alphaBars, sampleDDIM, uniformTimes} from './ddim.js';
+import {alphaBars, candidateSeed, gaussianNoise, sampleDDIM, uniformTimes} from './ddim.js?v=2';
 
 const RUNTIME = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const MODELS = new URL('./models/', import.meta.url);
@@ -31,15 +31,33 @@ export async function prepareRuntime() {
   ort.env.wasm.wasmPaths = RUNTIME;
   ort.env.wasm.numThreads = 1;  // GitHub Pages need not set cross-origin isolation headers.
   ort.env.webgpu.adapter = adapter;
-  const config = await (await checkedFetch(new URL('config.json', MODELS), '采样配置')).json();
+  const config = await (await checkedFetch(new URL('config.json?v=2', MODELS), '采样配置')).json();
   return {ort, adapter, config, bars: alphaBars(config.schedule)};
+}
+
+async function openModel(ort, {url}, fileLabel) {
+  const bytes = await (await checkedFetch(new URL(url, MODELS), fileLabel)).arrayBuffer();
+  return ort.InferenceSession.create(bytes, {executionProviders: ['webgpu']});
+}
+
+async function readOutput(session, feeds, name) {
+  try {
+    const result = await session.run(feeds);
+    const output = result[name];
+    try {
+      return Float32Array.from(await output.getData());
+    } finally {
+      output.dispose();
+    }
+  } finally {
+    Object.values(feeds).forEach(tensor => tensor.dispose());
+  }
 }
 
 export async function loadNetwork(runtime, mode) {
   const {ort, config} = runtime;
   if (!Object.hasOwn(config.models, mode)) throw new RangeError('生成模式无效');
-  const bytes = await (await checkedFetch(new URL(config.models[mode].url, MODELS), '模型权重')).arrayBuffer();
-  const session = await ort.InferenceSession.create(bytes, {executionProviders: ['webgpu']});
+  const session = await openModel(ort, config.models[mode], '模型权重');
   const conditioned = mode === 'conditional';
 
   async function predict(image, t, label) {
@@ -48,22 +66,30 @@ export async function loadNetwork(runtime, mode) {
       t: new ort.Tensor('float32', Float32Array.of(t), [1]),
     };
     if (conditioned) feeds.labels = new ort.Tensor('int32', Int32Array.of(label), [1]);
-    try {
-      const {epsilon} = await session.run(feeds);
-      try {
-        return Float32Array.from(await epsilon.getData());
-      } finally {
-        epsilon.dispose();
-      }
-    } finally {
-      Object.values(feeds).forEach(tensor => tensor.dispose());
-    }
+    return readOutput(session, feeds, 'epsilon');
   }
 
   return {predict, release: () => session.release()};
 }
 
-export function generate(runtime, network, {mode, digit, steps, initialNoise, onProgress}) {
+export async function loadQualityClassifier({ort, config}) {
+  const session = await openModel(ort, config.quality.classifier, '字形检查模型');
+  async function probabilities(image) {
+    const feeds = {image: new ort.Tensor('float32', image, [1, 1, 28, 28])};
+    const logits = await readOutput(session, feeds, 'logits');
+    if (logits.length !== 10 || !logits.every(Number.isFinite)) {
+      throw new Error('字形检查模型返回了无效结果');
+    }
+    const peak = Math.max(...logits);
+    const weights = Array.from(logits, value => Math.exp(value - peak));
+    const total = weights.reduce((sum, value) => sum + value, 0);
+    return weights.map(value => value / total);
+  }
+  return {probabilities, release: () => session.release()};
+}
+
+export function generate(runtime, network, {mode, digit, steps, initialNoise, onProgress,
+                                            guidance = runtime.config.guidance}) {
   const {config, bars} = runtime;
   if (!config.supported_steps.includes(steps)) throw new RangeError('采样步数无效');
   const conditioned = mode === 'conditional';
@@ -73,11 +99,30 @@ export function generate(runtime, network, {mode, digit, steps, initialNoise, on
   const times = uniformTimes(config.schedule.timesteps, steps);
   async function predict(image, t) {
     const epsilon = await network.predict(image, t, digit);
-    if (conditioned && config.guidance !== 1) {
+    if (conditioned && guidance !== 1) {
       const base = await network.predict(image, t, config.null_digit);
-      return epsilon.map((value, i) => f32(base[i] + f32(config.guidance * f32(value - base[i]))));
+      return epsilon.map((value, i) => f32(base[i] + f32(guidance * f32(value - base[i]))));
     }
     return epsilon;
   }
   return sampleDDIM({initialNoise, times, bars, predict, onProgress});
+}
+
+export async function generateReadable(runtime, network, classifier,
+                                       {mode, digit, steps, seed, onAttempt, onProgress}) {
+  const {guidance, threshold, max_attempts: limit} = runtime.config.quality;
+  // Validate the original seed before deriving retries.
+  let initialNoise = gaussianNoise(seed);
+  let best;
+  for (let i = 0; i < limit; i += 1) {
+    const attempt = i + 1;
+    if (i) initialNoise = gaussianNoise(candidateSeed(seed, i));
+    onAttempt?.(attempt, limit, initialNoise);
+    const image = await generate(runtime, network, {mode, digit, steps, initialNoise, guidance, onProgress});
+    const probabilities = await classifier.probabilities(image);
+    const score = mode === 'conditional' ? probabilities[digit] : Math.max(...probabilities);
+    if (score >= threshold) return {image, attempts: attempt, usedAttempt: attempt, accepted: true};
+    if (!best || score > best.score) best = {image, score, usedAttempt: attempt};
+  }
+  return {image: best.image, attempts: limit, usedAttempt: best.usedAttempt, accepted: false};
 }

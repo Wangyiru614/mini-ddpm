@@ -41,6 +41,11 @@ export function gaussianNoise(seed) {
   return noise;
 }
 
+// The first attempt uses the requested seed. Retries traverse distinct uint32 seeds.
+export function candidateSeed(seed, attemptIndex) {
+  return (seed + Math.imul(attemptIndex, 0x9e3779b9)) >>> 0;
+}
+
 export function grayscale(x) {
   return Math.round((Math.max(-1, Math.min(1, x)) + 1) * 127.5);
 }

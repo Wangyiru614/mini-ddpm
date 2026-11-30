@@ -29,8 +29,9 @@ def main():
     parser.add_argument('--output', default='outputs')
     parser.add_argument('--threads', type=int, default=4)
     parser.add_argument('--epochs', type=int, default=3)
+    parser.add_argument('--seed', type=int, default=4321)
     args = parser.parse_args()
-    configure(4321, args.threads)
+    configure(args.seed, args.threads)
     model = DigitClassifier()
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     train = MNIST(args.data, train=True, download=False)
@@ -63,7 +64,7 @@ def main():
               'test_accuracy': correct/len(test), 'threshold': .9,
               'confident_test_fraction': confident_count/len(test),
               'confident_test_accuracy': confident_correct/max(1, confident_count),
-              'training_and_test_seconds': time.perf_counter()-start, 'seed': 4321}
+              'training_and_test_seconds': time.perf_counter()-start, 'seed': args.seed}
     write_json(output/'classifier_summary.json', result)
     print(result, flush=True)
 

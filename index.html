@@ -7,8 +7,8 @@
   <meta name="description" content="在浏览器内使用 WebGPU 和 DDIM，从随机噪声生成 MNIST 手写数字。">
   <title>mini-DDPM · 手写数字生成</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="./style.css">
-  <script type="module" src="./app.js"></script>
+  <link rel="stylesheet" href="./style.css?v=2">
+  <script type="module" src="./app.js?v=2"></script>
 </head>
 <body>
   <main class="shell">
@@ -48,6 +48,13 @@
             <div class="seed-row">
               <input id="seed" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="2026" required>
               <button type="button" id="random-seed" class="secondary">换一个</button>
+            </div>
+          </div>
+          <div class="quality-option">
+            <input id="readable" type="checkbox" checked aria-describedby="readable-help">
+            <div>
+              <label for="readable">提高字形可辨性</label>
+              <p id="readable-help">字形把握不足时重采，每张最多生成 3 次。关闭可复现实验基线。</p>
             </div>
           </div>
           <button class="primary" id="generate" type="submit">生成数字<span aria-hidden="true"> →</span></button>

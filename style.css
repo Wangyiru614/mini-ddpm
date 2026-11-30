@@ -29,6 +29,10 @@ input, select { width: 100%; background: #f8faf9; }
 button { cursor: pointer; font-weight: 650; }
 button:disabled, fieldset:disabled button { cursor: wait; opacity: .65; }
 select:disabled { color: #66756f; }
+.quality-option { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 9px; }
+.quality-option input { appearance: auto; width: 16px; height: 16px; min-height: 0; margin: 2px 0 0; accent-color: var(--green); }
+.quality-option label { font-size: .88rem; font-weight: 650; cursor: pointer; }
+.quality-option p { margin-top: 4px; color: var(--muted); font-size: .78rem; line-height: 1.5; }
 :focus-visible { outline: 2px solid #28765e; outline-offset: 3px; }
 .primary { background: var(--green); color: white; border-color: var(--green); margin-top: 3px; }
 .primary:hover:enabled { background: #104a38; }

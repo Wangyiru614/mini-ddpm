@@ -1,5 +1,5 @@
-import {gaussianNoise, grayscale} from './ddim.js';
-import {generate, loadNetwork, prepareRuntime} from './runtime.js';
+import {gaussianNoise, grayscale} from './ddim.js?v=2';
+import {generate, generateReadable, loadNetwork, loadQualityClassifier, prepareRuntime} from './runtime.js?v=2';
 
 const byId = id => document.getElementById(id);
 const form = byId('controls');
@@ -8,6 +8,7 @@ const mode = byId('mode');
 const digit = byId('digit');
 const steps = byId('steps');
 const seed = byId('seed');
+const readable = byId('readable');
 const canvas = byId('result');
 const context = canvas.getContext('2d');
 const progress = byId('progress');
@@ -16,6 +17,7 @@ const loadTime = byId('load-time');
 const generateTime = byId('generate-time');
 const models = new Map();
 let runtime;
+let classifier;
 
 function render(image, label) {
   const pixels = context.createImageData(28, 28);
@@ -62,6 +64,7 @@ form.addEventListener('submit', async event => {
   const label = Number(digit.value);
   const count = Number(steps.value);
   const randomSeed = seed.valueAsNumber;
+  const checkQuality = readable.checked;
   fields.disabled = true;
   form.setAttribute('aria-busy', 'true');
   progress.max = count;
@@ -77,23 +80,42 @@ form.addEventListener('submit', async event => {
     }
     const {network, load} = models.get(selected);
     loadTime.textContent = timesText(load);
-    const initialNoise = gaussianNoise(randomSeed);
-    render(initialNoise, '初始高斯噪声');
-    showStatus(`采样中 · 0 / ${count}`);
+    if (checkQuality && !classifier) {
+      showStatus('正在加载字形检查模型…');
+      classifier = await loadQualityClassifier(runtime);
+    }
+    let attemptText = '';
+    function beginAttempt(attempt, limit, initialNoise) {
+      attemptText = checkQuality ? `第 ${attempt} / ${limit} 次 · ` : '';
+      progress.value = 0;
+      render(initialNoise, '初始高斯噪声');
+      showStatus(`${attemptText}采样中 · 0 / ${count}`);
+    }
+    function onProgress(done, total, intermediate) {
+      progress.value = done;
+      if (done === 1 || done % 5 === 0 || done === total) {
+        showStatus(`${attemptText}采样中 · ${done} / ${total}`);
+        render(intermediate, `采样进度 ${done} / ${total}`);
+      }
+    }
     const start = performance.now();
-    const image = await generate(runtime, network, {
-      mode: selected, digit: label, steps: count, initialNoise,
-      onProgress(done, total, intermediate) {
-        progress.value = done;
-        if (done === 1 || done % 5 === 0 || done === total) {
-          showStatus(`采样中 · ${done} / ${total}`);
-          render(intermediate, `采样进度 ${done} / ${total}`);
-        }
-      },
-    });
+    const options = {mode: selected, digit: label, steps: count, onProgress};
+    let result;
+    if (checkQuality) {
+      result = await generateReadable(runtime, network, classifier, {
+        ...options, seed: randomSeed, onAttempt: beginAttempt,
+      });
+    } else {
+      const initialNoise = gaussianNoise(randomSeed);
+      beginAttempt(1, 1, initialNoise);
+      result = {image: await generate(runtime, network, {...options, initialNoise}), attempts: 1, accepted: true};
+    }
     generateTime.textContent = timesText(performance.now() - start);
-    render(image, selected === 'conditional' ? `以数字 ${label} 为目标生成的手写图像` : '无条件生成的手写数字图像');
-    showStatus(`生成完成 · ${count} 步 · 种子 ${randomSeed}`);
+    render(result.image, selected === 'conditional' ? `以数字 ${label} 为目标生成的手写图像` : '无条件生成的手写数字图像');
+    const retry = result.attempts > 1 ? ` · 重采 ${result.attempts - 1} 次` : '';
+    const uncertain = result.accepted ? '' : selected === 'conditional'
+      ? ' · 目标可能不符，可更换种子' : ' · 字形可能难辨，可更换种子';
+    showStatus(`生成完成 · ${count} 步 · 种子 ${randomSeed}${retry}${uncertain}`);
   } catch (error) {
     showStatus(`生成失败。${error.message}`, true);
   } finally {

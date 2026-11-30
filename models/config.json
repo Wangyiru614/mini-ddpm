@@ -105,6 +105,21 @@
       }
     }
   },
+  "quality": {
+    "classifier": {
+      "url": "quality-classifier.onnx",
+      "weight_sha256": "0e8c4089cc502f6e24c6e33615990b92492752a258d1b0b44a66909cb77a4397",
+      "onnx_sha256": "9e8e34ea30ae8aaf4e97131a8881c00dc5cce4e6b374dd85a0aa6e56845e9993",
+      "bytes": 829650,
+      "pytorch_onnx_cpu_logits": {
+        "mean_abs": 4.26173210144043e-07,
+        "max_abs": 1.1622905731201172e-06
+      }
+    },
+    "guidance": 6,
+    "max_attempts": 3,
+    "threshold": 0.9
+  },
   "export": {
     "opset": 17,
     "pytorch_version": "2.15.0+cpu",

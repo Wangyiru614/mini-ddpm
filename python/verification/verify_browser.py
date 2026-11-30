@@ -8,7 +8,7 @@ import platform
 from pathlib import Path
 from statistics import median
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright
 
 
@@ -51,7 +51,7 @@ RUN_MODE = r'''async ({mode, repeats}) => {
   const singleStep = await network.predict(initialNoise, fixture.t, fixture.label);
   const stepRef = f32(await (await get(`${mode}-epsilon.f32`)).arrayBuffer());
   const generateAt = steps => generate(rt, network, {mode, digit: fixture.label, steps, initialNoise});
-  const final = await generateAt(fixture.steps);  // Also warm up the full production path.
+  const final = await generateAt(fixture.steps);  // Also warm up baseline sampling.
   const finalRef = f32(await (await get(`${mode}-final.f32`)).arrayBuffer());
   const singleError = compare(singleStep, stepRef);
   const finalError = compare(final, finalRef);
@@ -134,6 +134,83 @@ def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
+def run_generation(page, *, mode, digit, steps, seed, readable):
+    page.select_option('#mode', mode)
+    if mode == 'conditional':
+        page.select_option('#digit', str(digit))
+    page.select_option('#steps', str(steps))
+    page.fill('#seed', str(seed))
+    page.locator('#readable').set_checked(readable)
+    page.click('#generate')
+    page.wait_for_function("!document.querySelector('#fields').disabled", timeout=120_000)
+    status = page.locator('#status').inner_text()
+    if not status.startswith('生成完成') or page.locator('#progress').evaluate('(el) => el.value') != steps:
+        raise RuntimeError(status)
+    return status, page.locator('#result').evaluate('(el) => el.toDataURL()')
+
+
+def verify_quality_ui(browser, url, output):
+    context = browser.new_context(viewport={'width': 1216, 'height': 850})
+    page = context.new_page()
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(url, wait_until='domcontentloaded')
+    assert page.locator('#readable').is_checked()
+
+    def classify_canvas():
+        return page.evaluate("""async () => {
+          const {prepareRuntime, loadQualityClassifier} = await import('./runtime.js?v=2');
+          window.qualityTestClassifier ??= await loadQualityClassifier(await prepareRuntime());
+          const pixels = document.querySelector('#result').getContext('2d').getImageData(0, 0, 28, 28).data;
+          const tensor = Float32Array.from({length: 784}, (_, i) => pixels[i * 4] / 127.5 - 1);
+          const scores = await window.qualityTestClassifier.probabilities(tensor);
+          const peak = Math.max(...scores);
+          return {predicted: scores.indexOf(peak), confidence: peak, target_9: scores[9]};
+        }""")
+
+    seed = 3520072520
+    comparison = Image.new('RGB', (450, 288), '#f2f4f3')
+    draw = ImageDraw.Draw(comparison)
+    draw.text((150, 24), 'Baseline', fill='#152722', anchor='mm')
+    draw.text((308, 24), 'Improved', fill='#152722', anchor='mm')
+    conditional = []
+    for row, steps in enumerate((10, 200)):
+        draw.text((74, 105 + 124 * row), f'{steps} steps', fill='#152722', anchor='rm')
+        pair = []
+        for checked in (False, True):
+            case = {'mode': 'conditional', 'digit': 9, 'steps': steps, 'seed': seed, 'readable': checked}
+            status, image = run_generation(page, **case)
+            scores = classify_canvas()
+            assert scores['predicted'] == (9 if checked else 7), scores
+            if checked:
+                assert scores['target_9'] >= .9 and '重采' not in status, status
+            raw = base64.b64decode(image.split(',', 1)[1])
+            thumb = Image.open(BytesIO(raw)).convert('RGB').resize((112, 112), Image.Resampling.NEAREST)
+            comparison.paste(thumb, (94 + 158 * int(checked), 49 + 124 * row))
+            pair.append({**case, 'status': status, 'classifier': scores,
+                         'ui_seconds': float(page.locator('#generate-time').inner_text().split()[0])})
+            if steps == 10 and checked:
+                assert run_generation(page, **case)[1] == image
+                page.screenshot(path=output / 'digit9.png', full_page=True)
+        conditional.extend(pair)
+    comparison.save(output / 'seed_3520072520.png')
+
+    case = {'mode': 'unconditional', 'digit': None, 'steps': 10, 'seed': 412515819}
+    old_status, old_image = run_generation(page, **case, readable=False)
+    old_scores = classify_canvas()
+    status, new_image = run_generation(page, **case, readable=True)
+    scores = classify_canvas()
+    assert old_scores['confidence'] < .9 <= scores['confidence'], (old_scores, scores)
+    assert '重采 1 次' in status and new_image != old_image
+    assert run_generation(page, **case, readable=True)[1] == new_image
+    assert not errors, errors
+    context.close()
+    return {'conditional': conditional, 'unconditional': {
+        **case, 'baseline': {'status': old_status, 'classifier': old_scores},
+        'readable': {'status': status, 'classifier': scores}, 'retry_reproduced': True,
+    }}
+
+
 def verify_ui(browser, url, output):
     context = browser.new_context(viewport={'width': 1216, 'height': 850})
     page = context.new_page()
@@ -142,17 +219,8 @@ def verify_ui(browser, url, output):
     page.goto(url, wait_until='domcontentloaded')
     assert page.locator('#digit option').all_text_contents() == list('0123456789')
     assert page.locator('#steps option').all_text_contents() == ['10', '20', '50', '200']
-    page.select_option('#steps', '10')
-
     def run(mode, seed):
-        page.select_option('#mode', mode)
-        page.fill('#seed', str(seed))
-        page.click('#generate')
-        page.wait_for_function("!document.querySelector('#fields').disabled", timeout=120_000)
-        status = page.locator('#status').inner_text()
-        if not status.startswith('生成完成') or page.locator('#progress').evaluate('(el) => el.value') != 10:
-            raise RuntimeError(status)
-        return page.locator('#result').evaluate('(el) => el.toDataURL()')
+        return run_generation(page, mode=mode, digit=7, steps=10, seed=seed, readable=False)[1]
 
     first = run('conditional', 2026)
     assert run('conditional', 2026) == first
@@ -187,6 +255,7 @@ def main():
     parser.add_argument('--channel', choices=('chrome', 'msedge'), default='chrome')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--headed', action='store_true')
+    parser.add_argument('--quality-only', action='store_true', help='Run the deployed stroke and retry regressions only')
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error('repeats must be positive')
@@ -196,6 +265,12 @@ def main():
         result = {'url': args.url, 'browser': args.channel, 'version': browser.version,
                   'headless': not args.headed, 'os': platform.platform(), 'batch_size': 1,
                   'repeats': args.repeats, 'modes': {}}
+        if args.quality_only:
+            result['quality'] = verify_quality_ui(browser, args.url, args.output)
+            write_json(args.output / 'results.json', result)
+            print(f'Quality regressions passed on {args.url}', flush=True)
+            browser.close()
+            return
         for mode in ('unconditional', 'conditional'):
             context = browser.new_context()
             page = context.new_page()
