@@ -1,0 +1,207 @@
+"""Measure Chrome/Edge WebGPU and compare its DDIM path with fixed PyTorch references."""
+
+import argparse
+import base64
+from io import BytesIO
+import json
+import platform
+from pathlib import Path
+from statistics import median
+
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+
+RUN_MODE = r'''async ({mode, repeats}) => {
+  const {prepareRuntime, loadNetwork, generate} = await import('./runtime.js');
+  const {uniformTimes, grayscale} = await import('./ddim.js');
+  const start = performance.now();
+  const rt = await prepareRuntime();
+  const network = await loadNetwork(rt, mode);
+  const firstLoadMs = performance.now() - start;
+  const {vendor, architecture, isFallbackAdapter} = rt.adapter.info;
+  const fixtureRoot = new URL('./models/parity/', location.href);
+  async function get(name) {
+    const r = await fetch(new URL(name, fixtureRoot));
+    if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
+    return r;
+  }
+  function f32(buffer) {
+    const view = new DataView(buffer);
+    return Float32Array.from({length: view.byteLength / 4}, (_, i) => view.getFloat32(i * 4, true));
+  }
+  function compare(actual, expected) {
+    if (actual.length !== expected.length || !actual.length ||
+        !actual.every(Number.isFinite) || !expected.every(Number.isFinite)) {
+      throw new Error('Invalid comparison arrays');
+    }
+    const errors = actual.map((x, i) => Math.abs(x - expected[i]));
+    return {mean_abs: errors.reduce((x, y) => x + y, 0) / errors.length, max_abs: Math.max(...errors)};
+  }
+  const fixture = await (await get('fixture.json')).json();
+  const packed = await (await get('initial-noise.f32')).arrayBuffer();
+  const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', packed)),
+                          b => b.toString(16).padStart(2, '0')).join('');
+  if (hash !== fixture.initial_noise_sha256) throw new Error('Shared noise hash mismatch');
+  const times = uniformTimes(rt.config.schedule.timesteps, fixture.steps);
+  if (JSON.stringify(times) !== JSON.stringify(fixture.timesteps)) throw new Error('Timestep mismatch');
+  const scheduleError = compare(rt.bars, fixture.alpha_bars).max_abs;
+  if (scheduleError > 1e-12) throw new Error('Schedule mismatch');
+  const initialNoise = f32(packed);
+  const singleStep = await network.predict(initialNoise, fixture.t, fixture.label);
+  const stepRef = f32(await (await get(`${mode}-epsilon.f32`)).arrayBuffer());
+  const generateAt = steps => generate(rt, network, {mode, digit: fixture.label, steps, initialNoise});
+  const final = await generateAt(fixture.steps);  // Also warm up the full production path.
+  const finalRef = f32(await (await get(`${mode}-final.f32`)).arrayBuffer());
+  const singleError = compare(singleStep, stepRef);
+  const finalError = compare(final, finalRef);
+  if (singleError.max_abs > 1e-4 || finalError.max_abs > 2e-3) throw new Error(JSON.stringify({singleError, finalError}));
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 28;
+  const ctx = canvas.getContext('2d');
+  const pixels = ctx.createImageData(28, 28);
+  final.forEach((value, i) => {
+    const gray = grayscale(value);
+    pixels.data.set([gray, gray, gray, 255], i * 4);
+  });
+  ctx.putImageData(pixels, 0, 0);
+  const finalPng = canvas.toDataURL('image/png');
+  const refPng = await createImageBitmap(await (await get(`${mode}-python.png`)).blob());
+  ctx.drawImage(refPng, 0, 0);
+  const referencePixels = ctx.getImageData(0, 0, 28, 28).data;
+  const browserPixels = Float64Array.from(final, grayscale);
+  const pythonPixels = Float64Array.from({length: 784}, (_, i) => referencePixels[4 * i]);
+  const pixelError = compare(browserPixels, pythonPixels);
+  pixelError.different = browserPixels.filter((value, i) => value !== pythonPixels[i]).length;
+  const timings = {};
+  for (const steps of rt.config.supported_steps) timings[steps] = [];
+  for (let i = 0; i < repeats; i += 1) {
+    const order = rt.config.supported_steps;
+    for (const steps of [...order.slice(i % order.length), ...order.slice(0, i % order.length)]) {
+      const tick = performance.now();
+      await generateAt(steps);
+      timings[steps].push(performance.now() - tick);
+    }
+  }
+  await network.release();
+  return {firstLoadMs, adapter: {vendor, architecture, isFallbackAdapter}, scheduleError,
+          hash, fixtureSteps: fixture.steps, label: mode === 'conditional' ? fixture.label : null,
+          singleError, finalError, pixelError, finalPng, timings, runtime: rt.ort.env.versions.web};
+}'''
+
+
+PROFILE = r'''async () => {
+  const {prepareRuntime, loadNetwork} = await import('./runtime.js');
+  const submissions = [];
+  const rt = await prepareRuntime({profile: data => submissions.push(data)});
+  const support = rt.adapter.features.has('timestamp-query');
+  if (!support) return {timestampQuery: false};
+  const output = {};
+  for (const mode of ['unconditional', 'conditional']) {
+    const network = await loadNetwork(rt, mode);
+    await network.predict(new Float32Array(784), 999, 7);
+    const queue = rt.ort.env.webgpu.device?.queue;
+    if (queue) await queue.onSubmittedWorkDone();
+    for (let attempt = 0; attempt < 20 && !submissions.length; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    const nodes = submissions.splice(0);
+    output[mode] = {gpuEvents: nodes.length, example: nodes.slice(0, 3)};
+    await network.release();
+  }
+  return {timestampQuery: true, ...output};
+}'''
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def verify_ui(browser, url, output):
+    context = browser.new_context(viewport={'width': 1216, 'height': 850})
+    page = context.new_page()
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(url, wait_until='domcontentloaded')
+    assert page.locator('#digit option').all_text_contents() == list('0123456789')
+    assert page.locator('#steps option').all_text_contents() == ['10', '20', '50', '200']
+    page.select_option('#steps', '10')
+
+    def run(mode, seed):
+        page.select_option('#mode', mode)
+        page.fill('#seed', str(seed))
+        page.click('#generate')
+        page.wait_for_function("!document.querySelector('#fields').disabled", timeout=120_000)
+        status = page.locator('#status').inner_text()
+        if not status.startswith('生成完成') or page.locator('#progress').evaluate('(el) => el.value') != 10:
+            raise RuntimeError(status)
+        return page.locator('#result').evaluate('(el) => el.toDataURL()')
+
+    first = run('conditional', 2026)
+    assert run('conditional', 2026) == first
+    assert run('conditional', 2027) != first
+    run('conditional', 2026)
+    page.screenshot(path=output / 'desktop.png', full_page=True)
+    unconditioned = run('unconditional', 2026)
+    assert page.locator('#digit').is_disabled() and unconditioned != first
+    page.set_viewport_size({'width': 390, 'height': 844})
+    assert page.evaluate('document.documentElement.scrollWidth === innerWidth')
+    page.screenshot(path=output / 'narrow.png', full_page=True)
+    assert not errors, errors
+    context.close()
+
+    context = browser.new_context()
+    context.add_init_script("Object.defineProperty(Navigator.prototype, 'gpu', {get: () => undefined})")
+    page = context.new_page()
+    page.goto(url, wait_until='domcontentloaded')
+    page.locator('#status[data-error]').wait_for()
+    message = page.locator('#status').inner_text()
+    assert 'WebGPU' in message
+    context.close()
+    return {'same_seed_equal_canvas': True, 'changed_seed_changes_canvas': True,
+            'both_modes_complete': True, 'no_horizontal_overflow_at_390px': True,
+            'webgpu_missing_simulation': message}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--url', default='http://127.0.0.1:8280/')
+    parser.add_argument('--output', type=Path, default=Path('experiments/web_validation/browser'))
+    parser.add_argument('--channel', choices=('chrome', 'msedge'), default='chrome')
+    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--headed', action='store_true')
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error('repeats must be positive')
+    args.output.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel=args.channel, headless=not args.headed)
+        result = {'url': args.url, 'browser': args.channel, 'version': browser.version,
+                  'headless': not args.headed, 'os': platform.platform(), 'batch_size': 1,
+                  'repeats': args.repeats, 'modes': {}}
+        for mode in ('unconditional', 'conditional'):
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(args.url, wait_until='domcontentloaded')
+            print(f'{mode}: loading, comparing and benchmarking {args.url}', flush=True)
+            data = page.evaluate(RUN_MODE, {'mode': mode, 'repeats': args.repeats})
+            png = base64.b64decode(data.pop('finalPng').split(',', 1)[1])
+            Image.open(BytesIO(png)).verify()
+            (args.output / f'{mode}-browser.png').write_bytes(png)
+            data['median_ms'] = {steps: median(values) for steps, values in data['timings'].items()}
+            result['modes'][mode] = data
+            write_json(args.output / 'results.json', result)
+            print(mode, data['singleError'], data['finalError'], data['median_ms'], flush=True)
+            context.close()
+        profiling_context = browser.new_context()
+        profile_page = profiling_context.new_page()
+        profile_page.goto(args.url, wait_until='domcontentloaded')
+        result['webgpu_profile'] = profile_page.evaluate(PROFILE)
+        profiling_context.close()
+        result['ui'] = verify_ui(browser, args.url, args.output)
+        write_json(args.output / 'results.json', result)
+        browser.close()
+
+
+if __name__ == '__main__':
+    main()

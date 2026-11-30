@@ -1,0 +1,114 @@
+{
+  "schedule": {
+    "timesteps": 1000,
+    "beta_start": 0.0001,
+    "beta_end": 0.02
+  },
+  "supported_steps": [
+    10,
+    20,
+    50,
+    200
+  ],
+  "guidance": 2.0,
+  "null_digit": 10,
+  "models": {
+    "unconditional": {
+      "url": "unconditional.onnx",
+      "weight_sha256": "d5a5bd19db4e0f4bb4ec9cc3e275e73f4fd883910051d6dd89e205045cf59f63",
+      "onnx_sha256": "d77033cf79510933c2b787fd998725d2eb8908ce5974ce10c89582187e05701f",
+      "bytes": 4420669,
+      "parameters": 1097249,
+      "inputs": [
+        {
+          "name": "x_t",
+          "shape": [
+            1,
+            1,
+            28,
+            28
+          ],
+          "dtype": "tensor(float)"
+        },
+        {
+          "name": "t",
+          "shape": [
+            1
+          ],
+          "dtype": "tensor(float)"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "epsilon",
+          "shape": [
+            1,
+            1,
+            28,
+            28
+          ],
+          "dtype": "tensor(float)"
+        }
+      ],
+      "pytorch_onnx_cpu_single_step": {
+        "mean_abs": 2.344210900316414e-07,
+        "max_abs": 1.9073486328125e-06
+      }
+    },
+    "conditional": {
+      "url": "conditional.onnx",
+      "weight_sha256": "19064f682469186bed7b594afbeee9d308c2451eea54fc9f20ea2db831d1ee7d",
+      "onnx_sha256": "efc34c82b6ecdb006d7a59f2c7c5f8ce5fcea61819afe34ae128b51ed489c787",
+      "bytes": 2508310,
+      "parameters": 619129,
+      "inputs": [
+        {
+          "name": "x_t",
+          "shape": [
+            1,
+            1,
+            28,
+            28
+          ],
+          "dtype": "tensor(float)"
+        },
+        {
+          "name": "t",
+          "shape": [
+            1
+          ],
+          "dtype": "tensor(float)"
+        },
+        {
+          "name": "labels",
+          "shape": [
+            1
+          ],
+          "dtype": "tensor(int32)"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "epsilon",
+          "shape": [
+            1,
+            1,
+            28,
+            28
+          ],
+          "dtype": "tensor(float)"
+        }
+      ],
+      "pytorch_onnx_cpu_single_step": {
+        "mean_abs": 2.3249565262575538e-07,
+        "max_abs": 1.1920928955078125e-06
+      }
+    }
+  },
+  "export": {
+    "opset": 17,
+    "pytorch_version": "2.15.0+cpu",
+    "onnx_version": "1.23.2",
+    "onnxruntime_python_version": "1.32.0"
+  }
+}

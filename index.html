@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f2f4f3">
+  <meta name="description" content="在浏览器内使用 WebGPU 和 DDIM，从随机噪声生成 MNIST 手写数字。">
+  <title>mini-DDPM · 手写数字生成</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="intro">
+      <p class="project">mini-DDPM / MNIST</p>
+      <h1>从噪声生成手写数字</h1>
+      <p>设置生成条件，在浏览器里观察 DDIM 如何逐步还原字形。</p>
+    </header>
+    <div class="layout">
+      <form id="controls" class="panel settings">
+        <h2>生成设置</h2>
+        <fieldset id="fields">
+          <div class="field">
+            <label for="mode">生成模式</label>
+            <select id="mode">
+              <option value="unconditional">无条件生成</option>
+              <option value="conditional" selected>指定数字</option>
+            </select>
+          </div>
+          <div class="paired">
+            <div class="field">
+              <label for="digit">目标数字</label>
+              <select id="digit">
+                <option>0</option><option>1</option><option>2</option><option>3</option><option>4</option>
+                <option>5</option><option>6</option><option selected>7</option><option>8</option><option>9</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="steps">DDIM 步数</label>
+              <select id="steps">
+                <option>10</option><option>20</option><option selected>50</option><option>200</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="seed">随机种子</label>
+            <div class="seed-row">
+              <input id="seed" type="number" inputmode="numeric" min="0" max="4294967295" step="1" value="2026" required>
+              <button type="button" id="random-seed" class="secondary">换一个</button>
+            </div>
+          </div>
+          <button class="primary" id="generate" type="submit">生成数字<span aria-hidden="true"> →</span></button>
+        </fieldset>
+      </form>
+      <section class="panel preview" aria-labelledby="preview-title">
+        <div class="preview-head"><h2 id="preview-title">生成结果</h2><span class="dimensions">28 × 28</span></div>
+        <canvas id="result" width="28" height="28" role="img" aria-label="待生成的手写数字"></canvas>
+        <progress id="progress" value="0" max="50" aria-label="DDIM 采样进度"></progress>
+        <p id="status" role="status">选择生成设置后开始。</p>
+        <dl class="timings">
+          <div><dt>首次加载</dt><dd id="load-time">–</dd></div>
+          <div><dt>本次生成</dt><dd id="generate-time">–</dd></div>
+        </dl>
+      </section>
+    </div>
+    <footer><span>WebGPU · ONNX Runtime Web</span><a href="https://github.com/Wangyiru614/mini-ddpm">源代码 ↗</a></footer>
+  </main>
+</body>
+</html>
